@@ -1,5 +1,5 @@
 /**
- * server.js — GetOTP Render Server v4.44.1
+ * server.js — GetOTP Render Server v4.44.2
  *
  * VERSIONING: this server and the Android app version INDEPENDENTLY. There is
  * no single "GetOTP system version" — the app is far ahead because it changes

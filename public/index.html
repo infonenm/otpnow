@@ -1028,6 +1028,7 @@
                         <div id="dupBanner" class="dup-banner" hidden></div>
                         <div class="config-section">
                             <h4>Devices <span class="a-count" id="devicesCount">0</span>
+                                <span id="devicesScope" hidden style="font-family:var(--sans);letter-spacing:0;text-transform:none;font-size:13px;font-weight:400;color:var(--cyan-soft)"></span>
                                 <label id="inactiveToggleWrap" style="margin-left:auto;font-family:var(--sans);letter-spacing:0;text-transform:none;font-size:13px;font-weight:400;color:var(--text-2);cursor:pointer;display:none">
                                     <input type="checkbox" id="showInactive" style="vertical-align:middle;accent-color:var(--cyan)"> Show inactive (<span id="inactiveCount">0</span>)</label></h4>
                             <div id="devicesList" class="a-list"></div>
@@ -2283,6 +2284,12 @@
 
     function updateToggleBtn() {
         const btn = document.getElementById('forwardToggleBtn');
+        // The GLOBAL switch is admin-only (4.44.2). Decided here as well as in
+        // applyRole(): this runs on sign-in BEFORE applyRole, and it used to
+        // overwrite className — which removed `admin-only`, so applyRole never
+        // found the button and every user saw the global toggle. A user's only
+        // forwarding control is #overrideBtn (renderOverrideButton).
+        btn.style.display = me.role === 'admin' ? '' : 'none';
         btn.disabled = toggleInFlight;
         // Short label, unmistakable state: the fill colour already says which,
         // so the word "Forwarding" was carrying no information the button did
@@ -2291,7 +2298,9 @@
             ? 'Forwarding is ON for every device. Click to turn it off.'
             : 'Forwarding is OFF. Click to turn it on.';
         btn.textContent = globalForwarding ? 'Forwarding ON' : 'Forwarding OFF';
-        btn.className = 'forward-toggle-btn ' + (globalForwarding ? 'enabled' : 'disabled');
+        // classList, never className: other classes (admin-only) must survive.
+        btn.classList.toggle('enabled', globalForwarding);
+        btn.classList.toggle('disabled', !globalForwarding);
     }
 
     async function clearAllMessages() {
@@ -3640,15 +3649,32 @@
         }
         // Devices silent for more than a week are hidden unless asked for, and
         // the server deletes them after the second limit (4.39.0).
-        const inactive = allDevices.filter(d => d.inactive);
+        // The top-bar user picker scopes this list too (4.44.2): pick a user and
+        // only their phones are shown. Same ownership the server uses —
+        // assigned userId, or the resolved owner (an accepted claim). Old-copy
+        // detection above still looks at every device, since a copy can sit
+        // under a different owner than its newer row.
+        const target = commandTargetValue();
+        const scoped = target === 'all' ? allDevices
+            : allDevices.filter(d => d.userId === target || d.effectiveOwner === target);
+        const targetName = target === 'all' ? ''
+            : ((users.find(u => u.id === target) || {}).name || target);
+        const scopeEl = document.getElementById('devicesScope');
+        if (scopeEl) {
+            scopeEl.hidden = !targetName;
+            scopeEl.textContent = targetName ? '· ' + targetName : '';
+        }
+        const inactive = scoped.filter(d => d.inactive);
         const showAll = !!(document.getElementById('showInactive') || {}).checked;
-        const devices = showAll ? allDevices : allDevices.filter(d => !d.inactive);
+        const devices = showAll ? scoped : scoped.filter(d => !d.inactive);
         document.getElementById('inactiveCount').textContent = inactive.length;
         document.getElementById('inactiveToggleWrap').style.display = inactive.length ? '' : 'none';
         setCount('devicesCount', devices.length);
         if (!devices.length) {
             el.innerHTML = '<div class="a-empty"><span class="big">\u{1F4F1}</span>'
-                + (inactive.length
+                + (targetName && !inactive.length
+                    ? esc(targetName) + ' has no devices yet. Choose "All users" at the top to see every phone.'
+                    : inactive.length
                     ? 'No device has checked in during the last week. Turn on "Show inactive" to see the others.'
                     : 'No devices have registered yet. Install the current app on a phone '
                       + 'and it will appear here by itself.') + '</div>';
@@ -4078,6 +4104,9 @@
     document.addEventListener('change', (e) => {
         if (e.target.closest('[data-push-select]')) window._pushPicked = true;
         if (e.target.id === 'showInactive') loadAdmin();
+        // The user picker scopes the Devices list — redraw it if it is open.
+        if (e.target.id === 'commandTarget'
+            && document.getElementById('adminOverlay').classList.contains('open')) loadAdmin();
     });
     setInterval(() => {
         if (!(Date.now() < (window._watchDevicesUntil || 0))) return;
