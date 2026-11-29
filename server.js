@@ -1,5 +1,5 @@
 /**
- * server.js — GetOTP Render Server v4.44.2
+ * server.js — GetOTP Render Server v4.44.4
  *
  * VERSIONING: this server and the Android app version INDEPENDENTLY. There is
  * no single "GetOTP system version" — the app is far ahead because it changes
@@ -1719,7 +1719,10 @@ app.get('/api/history/summary', historyGate, requireAdmin, asyncRoute(async (req
     // — and it was being presented as totals. Say so rather than quietly
     // understating a busy month.
     const LIMIT = 500;
-    const rows = await firestore.queryHistory(history.COLLECTION, { from, limit: LIMIT });
+    // Optional user scope (4.44.3) — the dashboard's user picker. Same index as
+    // GET /api/history?userId= (userId ==, receivedAt desc), so no new one.
+    const userId = typeof req.query.userId === 'string' && req.query.userId ? req.query.userId : null;
+    const rows = await firestore.queryHistory(history.COLLECTION, { userId, from, limit: LIMIT });
 
     const byDay = {};
     for (const r of rows) {

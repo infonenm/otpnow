@@ -270,6 +270,13 @@ function req(method, urlPath, { body, token, apiKey } = {}) {
     assert.ok(Array.isArray(list), 'the dashboard needs a user list to build the target menu');
     assert.ok(list.some(u => u.id === 'rahim' && u.name === 'Rahim'),
         'with ids to send and names to display: ' + JSON.stringify(list));
+    // 4.44.3: per-user phone counts for the "Phones online" tile when scoped.
+    for (const u of list) {
+        assert.ok(Number.isInteger(u.devices) && Number.isInteger(u.online) && u.online <= u.devices,
+            'each user carries devices/online counts: ' + JSON.stringify(u));
+    }
+    assert.ok(list.reduce((a, u) => a + u.devices, 0) <= res.body.identity.devices,
+        'per-user counts never exceed the total');
 
     await req('POST', '/api/users/karim/active', { token: admin, body: { active: false } });
     res = await req('GET', '/api/full-settings', { token: admin });

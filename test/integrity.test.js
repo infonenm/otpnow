@@ -247,9 +247,15 @@ const num = () => '0171' + String(1000000 + (++n)).slice(-7);   // a fresh numbe
 
     // Same batch rule on the filter-save path, with a parked fetch.
     const f2 = num();
+    // Texts the UNIVERSAL fallback (4.44.0) cannot read either. "Your OTP is
+    // 111111" stopped being a no-code message when universal arrived: it was
+    // read at ARRIVAL despite the broken rule, so the filter fix changed
+    // nothing and this waiter (parked without the getOtp-first check serveOtp
+    // does) was never woken — a stale test, not a server bug (4.44.4).
     store.setFilters([{ phoneNumber: 'DEFAULT', patterns: ['NOMATCH(\\d{4})'] }]);
-    store.addSms('IVAC', f2, 'Your OTP is 111111', Date.now(), null, 'f2a');
-    store.addSms('IVAC', f2, 'Your OTP is 445566', Date.now(), null, 'f2b');
+    store.addSms('IVAC', f2, 'Ref 111111', Date.now(), null, 'f2a');
+    store.addSms('IVAC', f2, 'Ref 445566', Date.now(), null, 'f2b');
+    assert.strictEqual(store.getOtp(f2, null), null, 'precondition: nothing readable before the fix');
     const parkedF2 = store.waitForOtp(f2, 3000);
     store.setFilters(REAL_FILTERS);
     assert.strictEqual(await parkedF2, '445566', 'a filter fix wakes a parked fetch with the newer code');
@@ -268,6 +274,17 @@ const num = () => '0171' + String(1000000 + (++n)).slice(-7);   // a fresh numbe
     assert.strictEqual(sum.json.totals.cleared, 1, 'cleared has its own bucket');
     assert.strictEqual(sum.json.fetchRate, 50,
         'fetch rate = fetched / (fetched + expired + superseded): no_code and cleared are not misses');
+
+    // 4.44.3: the dashboard's user picker scopes the summary strip too.
+    const realQuery = firestore.queryHistory;
+    const seenQ = [];
+    firestore.queryHistory = async (c, q) => { seenQ.push(q); return realQuery(c, q); };
+    try {
+        await req('GET', '/api/history/summary?days=30&userId=rahim', { token: admin });
+        await req('GET', '/api/history/summary?days=30', { token: admin });
+    } finally { firestore.queryHistory = realQuery; }
+    assert.strictEqual(seenQ[0].userId, 'rahim', 'summary?userId= reaches the query');
+    assert.strictEqual(seenQ[1].userId, null, 'no userId means every user, as before');
 
     const set = await req('GET', '/api/settings?deviceId=dddddddddddddddd', { apiKey: 'test-key' });
     assert.ok(Math.abs(set.json.serverTime - Date.now()) < 5000, 'settings carry the server clock');

@@ -318,10 +318,15 @@ const SIM = '01719749470';
     assert.strictEqual((await req('GET', '/api/teach')).status, 401);
     assert.strictEqual((await req('POST', '/api/teach/test', { body: {} })).status, 401);
 
-    // A rule that does not read the new format at all.
+    // A rule that RECOGNISES the new format but reads no code from it — the
+    // operator's old pattern after IVAC changed the SMS. That "stops" on
+    // purpose, ahead of the universal fallback (4.44.0). A rule that simply
+    // does not match (the old 'prompted\\s+(\\d{4,8})') no longer leaves the
+    // SMS unread: universal reads Seven_Seven_… by itself, so this test went
+    // stale in 4.44.0 rather than finding a bug (4.44.4).
     const save = await req('POST', '/api/filters', { token: admin, body: { filters: [
         { phoneNumber: 'DEFAULT', patterns: ['(\\d{4,8})'] },
-        { phoneNumber: 'IVACBD', patterns: ['prompted\\s+(\\d{4,8})'] }] } });
+        { phoneNumber: 'IVACBD', patterns: ['sequence\\s+(\\w+)'] }] } });
     assert.strictEqual(save.status, 200);
     assert.deepStrictEqual(save.body.warnings, []);
 
@@ -379,7 +384,7 @@ const SIM = '01719749470';
     // A manual save that breaks the taught message WARNS (and still saves).
     const breaking = await req('POST', '/api/filters', { token: admin, body: { filters: [
         { phoneNumber: 'DEFAULT', patterns: ['(\\d{4,8})'] },
-        { phoneNumber: 'IVACBD', patterns: ['prompted\\s+(\\d{4,8})'] }] } });
+        { phoneNumber: 'IVACBD', patterns: ['sequence\\s+(\\w+)'] }] } });
     assert.strictEqual(breaking.status, 200);
     assert.strictEqual(breaking.body.warnings.length, 1);
     assert.ok(/would now read as no code — it should be 778050/.test(breaking.body.warnings[0]), breaking.body.warnings[0]);

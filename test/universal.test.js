@@ -414,6 +414,13 @@ test('mixed alphanum BEFORE keyword: R5t2Wp is your OTP', () => {
 
 // ── "enter X to verify" tight-slot patterns ──
 
+test('mixed alphanum BEFORE keyword with a service name between (4.44.4)', () => {
+    assert.strictEqual(universal('E4H7n0 is your IVAC code'), 'E4H7n0');
+    assert.strictEqual(universal('Ab3Xy9 is your Google verification code'), 'Ab3Xy9');
+    // Still mixed letters+digits only: a plain word before "code" is never it.
+    assert.strictEqual(universal('Hello there is your IVAC code'), null);
+});
+
 test('enter E4H7n0 to verify (tight slot)', () => {
     assert.strictEqual(universal('please enter E4H7n0 to verify'), 'E4H7n0');
 });

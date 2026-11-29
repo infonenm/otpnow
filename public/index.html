@@ -792,7 +792,7 @@
 
             <div class="bar-spacer"></div>
 
-            <select class="filter-dropdown admin-only" id="commandTarget" title="Which phones Test and Get latest act on" aria-label="Command target">
+            <select class="filter-dropdown admin-only" id="commandTarget" title="Show one user's messages, phones, history and SMS — Test, Get latest and Keep online act on the same choice" aria-label="User">
                 <option value="all">All users</option>
             </select>
             <button class="tb-btn" id="testMsgBtn" onclick="sendTestMessage()" title="Send a test message to the selected phones">Test</button>
@@ -1063,7 +1063,6 @@
                         </div>
                         <div class="config-section"><h4>Messages</h4>
                             <div class="config-add">
-                                <select id="histUser" onchange="loadHistory()" aria-label="User"><option value="">All users</option></select>
                                 <select id="histOutcome" onchange="renderHistory()" aria-label="Outcome">
                                     <option value="">Any outcome</option>
                                     <option value="fetched">fetched</option>
@@ -1085,7 +1084,7 @@
                         <div class="config-section"><h4>Bulk delete</h4>
                             <div class="config-add">
                                 <input id="histOlderThan" type="number" min="1" value="30" style="max-width:120px" aria-label="Days">
-                                <button onclick="deleteHistoryOlder()">Delete older than N days</button>
+                                <button onclick="deleteHistoryOlder()">Delete older than N days — all users</button>
                             </div>
                         </div>
                     </div>
@@ -1399,7 +1398,6 @@
         }
         try {
             document.getElementById('searchClear').classList.remove('show');
-            document.getElementById('histUser').innerHTML = '<option value="">All users</option>';
             document.getElementById('commandTarget').innerHTML = '<option value="all">All users</option>';
             document.getElementById('dupBanner').hidden = true;
             document.getElementById('navDevicesWarn').hidden = true;
@@ -1816,6 +1814,9 @@
         sel.innerHTML = '<option value="all">All users</option>'
             + list.map(u => `<option value="${esc(u.id)}">${esc(u.name)}</option>`).join('');
         sel.value = list.some(u => u.id === current) ? current : 'all';
+        // The picked user is gone (deactivated, removed): every view scoped to
+        // them must widen with the picker, not keep showing a stale subset.
+        if (sel.value !== current && current && current !== 'all') onScopeChange();
 
         // NEVER HIDE IT. The first version hid the dropdown when the list was
         // empty, which made "why can I not aim at a user?" unanswerable — it
@@ -2035,12 +2036,17 @@
     function renderAll() {
         const started = performance.now();
         const searchVal = (document.getElementById('searchInput').value || '').toLowerCase();
-        const filterVal = document.getElementById('numberFilter').value;
+        let filterVal = document.getElementById('numberFilter').value;
         const pending = [], used = [];
         const numbers = new Set();
 
-        for (const sms of Object.values(allMessages)) {
-            numbers.add(sms.recipient);
+        // The user picker first (4.44.3): it also decides which numbers the
+        // number filter offers, so a number of another user is never listed.
+        const scoped = Object.values(allMessages).filter(sms => inScope(sms.userId));
+        for (const sms of scoped) numbers.add(sms.recipient);
+        if (filterVal && !numbers.has(filterVal)) filterVal = '';
+
+        for (const sms of scoped) {
             if (filterVal && sms.recipient !== filterVal) continue;
             if (searchVal && !sms.recipient.toLowerCase().includes(searchVal) && !sms.sender.toLowerCase().includes(searchVal)) continue;
             // Only a message still inside its OTP window is pending. Superseded,
@@ -2304,7 +2310,9 @@
     }
 
     async function clearAllMessages() {
-        if (!(await askConfirm('Delete all SMS from server?', { ok: 'Delete all', danger: true }))) return;
+        // Not narrowed by the user picker (4.44.3) — say so while one is picked.
+        const who = scopeName() ? '\n\nThis is EVERY user\'s SMS, not only ' + scopeName() + '\'s.' : '';
+        if (!(await askConfirm('Delete all SMS from server?' + who, { ok: 'Delete all', danger: true }))) return;
         await authFetch('/api/clear-all', { method: 'POST', headers: authHeaders() });
     }
 
@@ -2570,6 +2578,40 @@
         if (me.role !== 'admin') return 'all';
         const sel = document.getElementById('commandTarget');
         return sel ? sel.value : 'all';
+    }
+
+    /*
+     * ONE USER PICKER SCOPES THE WHOLE DASHBOARD (4.44.3). The top-bar picker
+     * already aimed Test / Get latest / Keep online; it now also decides what
+     * Inbox, the stat tiles, Devices, History and Send SMS show. A user's own
+     * session is scoped server-side and always answers 'all' here.
+     *
+     * VIEW ONLY. Global destructive actions (Delete all SMS, bulk history
+     * delete) are not narrowed by it — they say "all users" instead.
+     */
+    function inScope(userId) {
+        const t = commandTargetValue();
+        return t === 'all' || userId === t;
+    }
+    function scopeName() {
+        const t = commandTargetValue();
+        if (t === 'all') return '';
+        const u = ((identity && identity.userList) || []).find(x => x.id === t);
+        return u ? u.name : t;
+    }
+    /** A job belongs to a user who queued it OR whose SIM it goes out on. */
+    function jobInScope(j) {
+        const t = commandTargetValue();
+        return t === 'all' || j.createdBy === t || j.fromOwner === t;
+    }
+    function onScopeChange() {
+        renderAll();
+        renderOutbox();
+        renderStats();
+        const open = id => document.getElementById(id).classList.contains('open');
+        if (open('adminOverlay')) loadAdmin();
+        if (open('historyOverlay')) loadHistory();
+        if (open('sendOverlay')) { pickScopedSender(); renderSendForm(); }
     }
 
     /*
@@ -4104,9 +4146,8 @@
     document.addEventListener('change', (e) => {
         if (e.target.closest('[data-push-select]')) window._pushPicked = true;
         if (e.target.id === 'showInactive') loadAdmin();
-        // The user picker scopes the Devices list — redraw it if it is open.
-        if (e.target.id === 'commandTarget'
-            && document.getElementById('adminOverlay').classList.contains('open')) loadAdmin();
+        // The user picker scopes the whole dashboard (4.44.3).
+        if (e.target.id === 'commandTarget') onScopeChange();
     });
     setInterval(() => {
         if (!(Date.now() < (window._watchDevicesUntil || 0))) return;
@@ -4202,39 +4243,43 @@
         el.style.color = isError ? 'var(--red)' : 'var(--teal)';
     }
 
+    let historyGen = 0;
     async function loadHistory() {
+        // A reply for the user picked BEFORE must never draw over the current
+        // pick (the picker can change while a read is in flight, 4.44.3).
+        const gen = ++historyGen;
         try {
             histSelected.clear();
-            const user = document.getElementById('histUser').value;
+            // The top-bar user picker scopes History (4.44.3) — strip and list.
+            const t = commandTargetValue();
+            const scope = t === 'all' ? '' : '&userId=' + encodeURIComponent(t);
             const [sum, list] = await Promise.all([
-                fetch('/api/history/summary?days=30', { headers: authHeaders() }),
-                fetch('/api/history?limit=300' + (user ? '&userId=' + encodeURIComponent(user) : ''),
-                      { headers: authHeaders() })
+                fetch('/api/history/summary?days=30' + scope, { headers: authHeaders() }),
+                fetch('/api/history?limit=300' + scope, { headers: authHeaders() })
             ]);
-            if (!sum.ok) { historyNotice(await describeFailure(sum), true); return; }
-            renderStrip(await sum.json());
+            if (gen !== historyGen) return;
+            // The strip and the list are independent: a failed summary must not
+            // hide the messages (and the reverse).
+            const sumProblem = sum.ok ? '' : await describeFailure(sum);
+            if (gen !== historyGen) return;
+            if (sum.ok) renderStrip(await sum.json());
             // A failed list read is NOT "nothing matches" (§14b-quinquies): a
             // user filter needs a Firestore index, and its error says which
             // (audit, 4.42.1).
             if (!list.ok) {
+                const problem = await describeFailure(list);
+                if (gen !== historyGen) return;
                 historyRows = [];
                 document.getElementById('historyList').innerHTML = '';
-                historyNotice(await describeFailure(list), true);
+                historyNotice(problem, true);
                 return;
             }
-            historyNotice('');
-            historyRows = (await list.json()).messages || [];
-            fillHistoryUsers();
+            const rows = (await list.json()).messages || [];
+            if (gen !== historyGen) return;
+            historyNotice(sumProblem, !!sumProblem);
+            historyRows = rows;
             renderHistory();
         } catch (e) { historyNotice('Could not reach the server', true); }
-    }
-
-    function fillHistoryUsers() {
-        const sel = document.getElementById('histUser');
-        if (sel.options.length > 1) return;
-        const seen = Array.from(new Set(historyRows.map(r => r.userId))).sort();
-        sel.innerHTML = '<option value="">All users</option>'
-            + seen.map(u => `<option value="${esc(u)}">${esc(u)}</option>`).join('');
     }
 
     /**
@@ -4470,7 +4515,9 @@
         const what = days === 0
             ? 'Delete the ENTIRE archive?\n\n0 days means everything, including today.'
             : 'Delete every archived message older than ' + days + ' days?';
-        if (!(await askConfirm(what + '\n\nThis cannot be undone.', { ok: 'Delete', danger: true }))) return;
+        // Not narrowed by the user picker — say so while one user is picked.
+        const who = scopeName() ? '\n\nThis is EVERY user\'s archive, not only ' + scopeName() + '\'s.' : '';
+        if (!(await askConfirm(what + who + '\n\nThis cannot be undone.', { ok: 'Delete', danger: true }))) return;
         try {
             const res = await fetch('/api/history/delete', { method: 'POST', headers: authHeaders(),
                 body: JSON.stringify({ olderThanDays: days }) });
@@ -4556,7 +4603,7 @@
     function renderStats() {
         const el = document.getElementById('statsRow');
         if (!el) return;
-        const msgs = Object.values(allMessages);
+        const msgs = Object.values(allMessages).filter(m => inScope(m.userId));
         const live = msgs.filter(m => m.status === 'pending' && (m.extractedCode || m.code)).length;
         const finished = msgs.filter(m => m.status !== 'pending').length;
         const badge = document.getElementById('navPending');
@@ -4564,12 +4611,19 @@
 
         const tiles = [{ k: 'LIVE CODES', v: String(live), s: live ? 'fetchable right now' : 'nothing waiting', c: 'gold' }];
         if (identity && typeof identity.devices === 'number') {
-            tiles.push({ k: 'PHONES ONLINE', v: (identity.devicesSeenRecently || 0) + '/' + identity.devices,
-                         s: 'checked in during the last 2 minutes', c: 'cyan' });
+            const t = commandTargetValue();
+            const u = t === 'all' ? null : (identity.userList || []).find(x => x.id === t);
+            // A server older than 4.44.3 sends no per-user counts: say "all".
+            const scoped = u && typeof u.devices === 'number';
+            tiles.push({ k: 'PHONES ONLINE',
+                         v: scoped ? u.online + '/' + u.devices
+                                   : (identity.devicesSeenRecently || 0) + '/' + identity.devices,
+                         s: scoped ? u.name + ' · checked in during the last 2 minutes'
+                                   : 'checked in during the last 2 minutes', c: 'cyan' });
         }
         if (outboxLoaded) {
             const from = dhakaDayStart();
-            const today = Object.values(outboxJobs).filter(j => j.createdAt >= from && j.status !== 'cancelled');
+            const today = Object.values(outboxJobs).filter(j => j.createdAt >= from && j.status !== 'cancelled' && jobInScope(j));
             const by = st => today.filter(j => j.status === st).length;
             const parts = [];
             if (by('delivered')) parts.push(by('delivered') + ' delivered');
@@ -4666,18 +4720,26 @@
             if (res.status === 401) { doLogout(); return; }
             if (!res.ok) { sendNotice(await describeFailure(res)); return; }
             sendOpts = await res.json();
-            // Keep the chosen SIM only while it can still send.
-            const still = (sendOpts.senders || []).find(x => x.deviceId + '|' + x.slot === sendFromKey && x.ok);
-            if (!still) {
-                const first = (sendOpts.senders || []).find(x => x.ok);
-                sendFromKey = first ? first.deviceId + '|' + first.slot : '';
-            }
+            pickScopedSender();
             renderSendForm();
         } catch (e) { sendNotice('Could not reach the server'); }
     }
 
+    /** The SIMs on offer: the picked user's only, when the admin picked one (4.44.3). */
+    function scopedSenders() {
+        return sendOpts ? (sendOpts.senders || []).filter(x => inScope(x.ownerId)) : [];
+    }
+
+    /** Keep the chosen SIM only while it can still send AND is in scope. */
+    function pickScopedSender() {
+        const list = scopedSenders();
+        if (list.some(x => x.deviceId + '|' + x.slot === sendFromKey && x.ok)) return;
+        const first = list.find(x => x.ok);
+        sendFromKey = first ? first.deviceId + '|' + first.slot : '';
+    }
+
     function currentSender() {
-        return sendOpts ? (sendOpts.senders || []).find(x => x.deviceId + '|' + x.slot === sendFromKey && x.ok) : null;
+        return scopedSenders().find(x => x.deviceId + '|' + x.slot === sendFromKey && x.ok) || null;
     }
 
     function renderSendForm() {
@@ -4696,7 +4758,7 @@
         }
 
         const from = document.getElementById('sendFrom');
-        const senders = sendOpts ? (sendOpts.senders || []) : [];
+        const senders = scopedSenders();
         from.innerHTML = senders.length ? senders
             .slice().sort((a, b) => (b.ok - a.ok) || a.ownerName.localeCompare(b.ownerName) || a.slot - b.slot)
             .map(x => {
@@ -4709,7 +4771,10 @@
                     <span class="r${dot === 'warn' ? ' warn' : ''}">${esc(x.ok ? (x.queued ? x.queued + ' waiting in its queue' : 'ready') : x.reason)}</span>
                 </button>`;
             }).join('')
-            : '<div class="a-empty">No phone of yours has reported its SIMs yet. Update the app to 4.36.0 on your phones.</div>';
+            : (scopeName()
+                ? '<div class="a-empty">' + esc(scopeName()) + ' has no phone that has reported its SIMs. '
+                  + 'Choose "All users" at the top to send from another phone.</div>'
+                : '<div class="a-empty">No phone of yours has reported its SIMs yet. Update the app to 4.36.0 on your phones.</div>');
 
         const users = document.getElementById('sendUsers');
         const dir = sendOpts ? (sendOpts.directory || []) : [];
@@ -4870,7 +4935,7 @@
     function renderOutbox() {
         const el = document.getElementById('outboxList');
         if (!el) return;
-        const all = Object.values(outboxJobs);
+        const all = Object.values(outboxJobs).filter(jobInScope);
         const clearBtn = document.getElementById('obClearBtn');
         if (clearBtn) clearBtn.hidden = !all.some(j => OB_CLEARABLE.has(j.status) && (me.role === 'admin' || j.createdBy === me.userId));
         const jobs = all.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : -1)).slice(0, 100);
@@ -4918,7 +4983,11 @@
      */
     async function clearOutbox(jobId) {
         const mine = j => me.role === 'admin' || j.createdBy === me.userId;
-        const n = jobId ? 1 : Object.values(outboxJobs).filter(j => OB_CLEARABLE.has(j.status) && mine(j)).length;
+        // With one user picked, "Clear finished" clears only what is on screen
+        // — that user's — by id, never {all:true} (4.44.3).
+        const clearable = Object.values(outboxJobs).filter(j => OB_CLEARABLE.has(j.status) && mine(j) && jobInScope(j));
+        const scopedIds = !jobId && scopeName() ? clearable.map(j => j.id) : null;
+        const n = jobId ? 1 : clearable.length;
         if (!n) return;
         const what = jobId ? 'Delete this SMS?' : `Delete ${n} finished SMS?`;
         if (!(await askConfirm(what + '\n\nRemoved from the outbox and from the server for good. '
@@ -4926,7 +4995,7 @@
                 { ok: 'Delete', danger: true }))) return;
         try {
             const res = await fetch('/api/send/clear', { method: 'POST', headers: authHeaders(),
-                body: JSON.stringify(jobId ? { jobIds: [jobId] } : { all: true }) });
+                body: JSON.stringify(jobId ? { jobIds: [jobId] } : (scopedIds ? { jobIds: scopedIds } : { all: true })) });
             if (res.status === 401) { notify('🔑 Session expired — sign in again'); doLogout(); return; }
             if (!res.ok) { notify('⚠️ ' + await describeFailure(res)); return; }
             const d = await res.json();
