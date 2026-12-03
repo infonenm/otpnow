@@ -561,6 +561,19 @@ test('extractDetailed returns UNIVERSAL for alphanum', () => {
     assert.strictEqual(result.pattern, '@universal');
 });
 
+// ── 4.44.5 ───────────────────────────────────────────────────────
+test('a word before the keyword only after "is your" (4.44.5)', () => {
+    assert.strictEqual(universal('Model A1B2 your code'), null, '"your" is not a service-name slot');
+    assert.strictEqual(universal('E4H7n0 is your IVAC code'), 'E4H7n0', 'the 4.44.4 case still reads');
+    assert.strictEqual(universal('E4H7n0 is your code'), 'E4H7n0');
+    assert.strictEqual(universal('Ab3Xy9 code'), 'Ab3Xy9', 'token directly before the keyword unchanged');
+});
+
+test('extractDetailed with filterRules absent does not throw (4.44.5)', () => {
+    assert.strictEqual(extractDetailed('Your OTP is 445566', 'X', '', undefined).code, '445566');
+    assert.strictEqual(extractDetailed('Your OTP is 445566', 'X', '', null).code, '445566');
+});
+
 // ── Summary ──────────────────────────────────────────────────────
 console.log(`\n${'═'.repeat(50)}`);
 console.log(`Results: ${passed} passed, ${failed} failed, ${passed + failed} total`);

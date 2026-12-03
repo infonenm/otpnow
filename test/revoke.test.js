@@ -8,7 +8,9 @@
  *   1. A removal is a standing block: remembered, survives a reload, refuses
  *      the registration the app makes on every start, and stops forwarding
  *      server-side whatever the phone believes.
- *   2. There is NO way back except a reinstall: no username, no "Allow back".
+ *   2. There is NO way back BY ITSELF: a username or a restart does not lift it.
+ *      (Since 4.45.0 a username is a REQUEST the admin may approve — that is
+ *      test/device-return.test.js; here it must still leave the phone removed.)
  *   3. A reinstall (same device id, a DIFFERENT installId) lifts it, and the
  *      phone comes back as a NEW, UNASSIGNED device — owner, SIM number and
  *      name of the removed row are not kept.

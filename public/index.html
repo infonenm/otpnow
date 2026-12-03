@@ -480,6 +480,9 @@
     .teach-row button.use{height:32px;padding:0 12px;border-radius:9px;background:var(--cyan-dim);border:1px solid var(--cyan-line);
         color:var(--cyan-soft);font-weight:600;font-size:13px;cursor:pointer;flex:none}
     .teach-row.unread{border-color:var(--orange-line);background:var(--orange-dim)}
+    .teach-row.suggest{border-color:var(--cyan-line);background:var(--cyan-dim)}
+    #deviceRequestList:not(:empty) + #deviceReturnedList:not(:empty){margin-top:10px}
+    .teach-row .pat{font-family:var(--mono);font-size:11.5px;color:var(--text-3);margin-top:4px;word-break:break-all}
     .teach-banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:12px 14px;border-radius:14px;
         background:var(--orange-dim);border:1px solid var(--orange-line);color:var(--orange-soft);font-size:14px}
     .teach-banner[hidden]{display:none}
@@ -881,6 +884,13 @@
                     <button class="x" onclick="dismissTeachBanner()" aria-label="Hide">✕</button>
                 </div>
 
+                <!-- A removed phone asks to come back, or was reinstalled (4.45.0). Admin only. -->
+                <div id="deviceReqBanner" class="teach-banner admin-only" hidden role="status">
+                    <span class="grow" id="deviceReqBannerText"></span>
+                    <button onclick="closeAllPanels();openAdmin()">Open Devices</button>
+                    <button class="x" onclick="dismissDeviceReqBanner()" aria-label="Hide">✕</button>
+                </div>
+
                 <div class="stats" id="statsRow"></div>
 
                 <div class="grid-container">
@@ -944,6 +954,14 @@
                             <section class="s-card teach" id="teachCard" aria-labelledby="sTeachTitle">
                                 <div class="s-head"><h4 id="sTeachTitle">🧩 Teach from SMS</h4>
                                     <span class="s-sub">When a sender changes its OTP format · Add applies immediately</span></div>
+                                <!-- Auto-teach suggestions (server 4.44.0 built them; 4.44.5 shows them).
+                                     A sender with no rule was read by the universal reader; the server
+                                     built and verified a rule for it. Nothing is added until you press Add. -->
+                                <div class="config-section" id="teachSuggestBox" hidden>
+                                    <h5>Suggested rules</h5>
+                                    <div class="s-sub" style="margin:-4px 0 8px">Read by the universal reader — check the code is right, then Add makes a rule for that sender.</div>
+                                    <div id="teachSuggestList"></div>
+                                </div>
                                 <div class="config-section" id="teachUnreadBox" hidden>
                                     <h5>Not read recently</h5>
                                     <div id="teachUnreadList"></div>
@@ -1026,6 +1044,13 @@
                         <h3>Devices <button class="config-close" onclick="closeAdmin()" aria-label="Close">✕</button></h3>
                         <div id="adminNotice" class="config-error admin-notice"></div>
                         <div id="dupBanner" class="dup-banner" hidden></div>
+                        <!-- Ways back for a removed phone (4.45.0): it asked with a username
+                             (Approve / Deny), or it was reinstalled (Reactivate / Dismiss). -->
+                        <div class="config-section" id="deviceReturnBox" hidden>
+                            <h4>Removed phones <span class="a-count" id="deviceReturnCount">0</span></h4>
+                            <div id="deviceRequestList" class="a-list"></div>
+                            <div id="deviceReturnedList" class="a-list"></div>
+                        </div>
                         <div class="config-section">
                             <h4>Devices <span class="a-count" id="devicesCount">0</span>
                                 <span id="devicesScope" hidden style="font-family:var(--sans);letter-spacing:0;text-transform:none;font-size:13px;font-weight:400;color:var(--cyan-soft)"></span>
@@ -1464,7 +1489,7 @@
                 if (stale()) return false;
                 applySettingsSnapshot(s);
                 applyRole();
-                if (me.role === 'admin') loadTeach();
+                if (me.role === 'admin') { loadTeach(); loadDeviceReturns(); }
             }
 
             connectRetryCount = 0;
@@ -1608,7 +1633,7 @@
         } catch (e) { /* the 60 s refresh and the next reconnect try again */ }
         if (stale()) return;
         try { loadOutbox(true); } catch (e) { }
-        if (me.role === 'admin') { loadTeach(); loadKeepOnline(); }
+        if (me.role === 'admin') { loadTeach(); loadKeepOnline(); loadDeviceReturns(); }
     }
 
     async function connectSSE() {
@@ -1702,6 +1727,16 @@
             }, 400);
         });
 
+        // A removed phone asks to come back, or was reinstalled (4.45.0).
+        eventSource.addEventListener('device_request', e => {
+            let d = {};
+            try { d = JSON.parse(e.data); } catch (x) { /* */ }
+            loadDeviceReturns();
+            notify(d.type === 'returned'
+                ? '\u{1F4F1} ' + (d.name || 'A removed phone') + ' was reinstalled — Reactivate it in Devices'
+                : '\u{1F4F1} ' + (d.name || 'A removed phone') + ' asks to come back' + (d.userName ? ' for ' + d.userName : ''));
+        });
+
         // Teach from SMS (4.43.0, admin only): a sender rule could not read an
         // SMS, or the taught list changed.
         eventSource.addEventListener('teach_unread', e => {
@@ -1718,6 +1753,19 @@
             });
         });
         eventSource.addEventListener('teach_change', () => loadTeach());
+        // Auto-teach suggestion (4.44.5 shows them): one toast per rule per minute.
+        eventSource.addEventListener('teach_suggestion', e => {
+            let d = {};
+            try { d = JSON.parse(e.data); } catch (x) { /* */ }
+            loadTeach().then(() => {
+                const k = 'sugg:' + String(d.rule || ''), now = Date.now();
+                window._teachToastAt = window._teachToastAt || {};
+                if (now - (window._teachToastAt[k] || 0) > 60_000) {
+                    window._teachToastAt[k] = now;
+                    notify('💡 Suggested rule for ' + (d.rule || 'a sender') + ' — open Teach to add it');
+                }
+            });
+        });
 
         eventSource.addEventListener('settings_change', e => {
             const d = JSON.parse(e.data);
@@ -3200,6 +3248,22 @@
                 <button class="del-btn" onclick="teachDismiss(${i})" title="Remove from this list" aria-label="Remove">✕</button>
             </div>`).join('');
 
+        // Suggested rules (4.44.5). Buttons carry the server's ref (escaped, in a
+        // data- attribute), not a list index — the list reloads on every SSE
+        // event, and an index could point at a different row by the time of the click.
+        const sugg = teachState.suggestions || [];
+        document.getElementById('teachSuggestBox').hidden = sugg.length === 0;
+        document.getElementById('teachSuggestList').innerHTML = sugg.map(s => `
+            <div class="teach-row suggest">
+                <div class="body">
+                    <div class="top"><b>${esc(s.rule)}</b><span>reads ${esc(s.code)}</span><span>${esc(teachAgo(s.at))}</span></div>
+                    <div class="msg">${esc(s.message)}</div>
+                    <div class="pat">${esc(s.pattern)}</div>
+                </div>
+                <button class="use" data-ref="${esc(s.ref)}" onclick="teachSuggestApply(this.dataset.ref)">Add</button>
+                <button class="del-btn" data-ref="${esc(s.ref)}" onclick="teachSuggestDismiss(this.dataset.ref)" title="Not now" aria-label="Dismiss">✕</button>
+            </div>`).join('');
+
         const ex = (teachState.examples || []).slice().reverse();
         const broken = teachState.broken || [];
         document.getElementById('teachExamples').innerHTML =
@@ -3288,6 +3352,41 @@
         try {
             const r = await fetch('/api/teach/unread/dismiss', { method: 'POST', headers: authHeaders(),
                 body: JSON.stringify({ ref: u.ref }) });
+            if (r.status === 401) { notify('🔑 Session expired — sign in again'); doLogout(); return; }
+            if (!r.ok) notify('⚠️ Not removed: ' + await describeFailure(r));
+        } catch (e) { notify('⚠️ Could not reach the server — not removed'); }
+        loadTeach();
+    }
+
+    // Add a suggested rule (4.44.5). The server re-runs the full Teach analysis
+    // against the CURRENT filters before saving, so a stale suggestion is
+    // refused rather than applied.
+    async function teachSuggestApply(ref) {
+        const s = (teachState.suggestions || []).find(x => x.ref === ref);
+        if (!s || teachBusy) return;
+        const ok = await askConfirm(`Add a rule for ${s.rule}?\n\nIt reads ${s.code} from:\n${s.message}\n\n`
+            + 'Add only if that is the right code.', { ok: 'Add rule' });
+        if (!ok) return;
+        teachBusy = true;
+        try {
+            const r = await fetch('/api/teach/suggestions/apply', { method: 'POST', headers: authHeaders(),
+                body: JSON.stringify({ ref }) });
+            if (r.status === 401) { notify('🔑 Session expired — sign in again'); doLogout(); return; }
+            if (!r.ok) notify('⚠️ Not added: ' + await describeFailure(r));
+            else {
+                const d = await r.json().catch(() => ({}));
+                notify('✅ Rule added for ' + (d.rule || s.rule) + ' — reads ' + (d.code || s.code));
+                loadAdmin();          // the filter list on this page now has the new rule
+            }
+        } catch (e) { notify('⚠️ Could not reach the server — not added'); }
+        finally { teachBusy = false; }
+        loadTeach();
+    }
+
+    async function teachSuggestDismiss(ref) {
+        try {
+            const r = await fetch('/api/teach/suggestions/dismiss', { method: 'POST', headers: authHeaders(),
+                body: JSON.stringify({ ref }) });
             if (r.status === 401) { notify('🔑 Session expired — sign in again'); doLogout(); return; }
             if (!r.ok) notify('⚠️ Not removed: ' + await describeFailure(r));
         } catch (e) { notify('⚠️ Could not reach the server — not removed'); }
@@ -3520,6 +3619,7 @@
             renderUsers(users);
             window._deviceLimits = { hide: dev.hideAfterDays || 7, del: dev.deleteAfterDays || 15 };
             renderDevices(dev.devices || [], users);
+            renderDeviceReturns(dev);
             if (hosts) renderHosts(hosts);
         } catch (e) { adminNotice('Could not reach the server', true); }
     }
@@ -4165,11 +4265,144 @@
         // "Allow back". Only reinstalling the app brings the phone back, and then
         // as a NEW, unassigned device. The confirm says exactly that, because a
         // mis-click now costs a reinstall on the phone.
+        // 4.45.0: it still never comes back BY ITSELF — but its user can ask
+        // (you approve or deny), and a reinstall is flagged for Reactivate.
         if (!(await askConfirm('Remove this device?\n\nIt stops forwarding immediately and disappears '
-            + 'from this list. It comes back ONLY if the app is reinstalled on that phone — '
-            + 'and then as a new, unassigned device (owner, SIM number and username are not '
-            + 'kept).\n\nThere is no undo here.', { ok: 'Remove device', danger: true }))) return;
+            + 'from this list. It never comes back by itself: its user can ask you to take it back '
+            + '(you approve or deny), and a reinstall brings it back as a new device you can '
+            + 'reactivate.', { ok: 'Remove device', danger: true }))) return;
         adminPost('/api/devices/' + encodeURIComponent(id) + '/remove', {}, 'Device removed');
+    }
+
+    // ═════════════════════════════════════════════════════════════════
+    //  REMOVED PHONES: THE WAYS BACK (server 4.45.0)
+    //
+    // A removed phone never comes back by itself. It can ASK (its user enters a
+    // username in Settings, no reinstall) — Approve restores it as it was,
+    // owned by that user; Deny leaves it removed. Or it was REINSTALLED and is
+    // already back as a new, unassigned device — Reactivate puts its old name,
+    // owner and fallback SIM back. Ids travel in data- attributes, read by the
+    // one delegated click handler below — never as source.
+    // ═════════════════════════════════════════════════════════════════
+    let deviceReq = { requests: [], returned: [] };
+    let deviceReqBannerHidden = '';
+
+    function oldRowLine(o) {
+        if (!o) return '<div class="a-sub">Removed before 4.45.0 — nothing kept to restore; it comes back as a new row.</div>';
+        const sims = (o.sims || []).map(x => 'SIM ' + x.slot + ' ' + x.number).join(' · ');
+        return `<div class="a-sub">Was: <b>${esc(o.name || o.model || '—')}</b>`
+            + (o.userId ? ` · owner ${esc(o.userName || o.userId)}${o.ownerActive ? '' : ' (no longer active)'}` : ' · unassigned')
+            + (sims ? ` · ${esc(sims)}` : '')
+            + (o.simNumber ? ` · fallback SIM ${esc(o.simNumber)}` : '') + '</div>';
+    }
+
+    function renderDeviceReturns(dev) {
+        deviceReq = { requests: (dev && dev.requests) || [], returned: (dev && dev.returned) || [] };
+        const n = deviceReq.requests.length + deviceReq.returned.length;
+        const box = document.getElementById('deviceReturnBox');
+        if (box) {
+            box.hidden = n === 0;
+            setCount('deviceReturnCount', n);
+            document.getElementById('deviceRequestList').innerHTML = deviceReq.requests.map(q => `
+            <div class="a-card is-warn">
+                <div class="a-head">
+                    <div class="a-avatar">\u{1F4F1}</div>
+                    <div class="a-ident">
+                        <div class="a-name">${esc(q.name || q.model || q.deviceId)} asks to come back</div>
+                        <div class="a-sub">for <b>${esc(q.userName || q.userId)}</b>${q.userActive ? '' : ' (deactivated)'}
+                            · asked ${esc(teachAgo(q.at))} · removed ${esc(hhmm(q.removedAt))}</div>
+                        ${oldRowLine(q.old)}
+                    </div>
+                </div>
+                <div class="a-foot"><span class="spacer"></span>
+                    <button class="a-btn good" data-act="approveDevice" data-id="${esc(q.deviceId)}">Approve</button>
+                    <button class="a-btn danger" data-act="denyDevice" data-id="${esc(q.deviceId)}">Deny</button>
+                </div>
+            </div>`).join('');
+            document.getElementById('deviceReturnedList').innerHTML = deviceReq.returned.map(r => `
+            <div class="a-card">
+                <div class="a-head">
+                    <div class="a-avatar">\u{1F4F1}</div>
+                    <div class="a-ident">
+                        <div class="a-name">${esc((r.old && r.old.name) || r.current.name || r.deviceId)} was reinstalled</div>
+                        <div class="a-sub">back ${esc(teachAgo(r.at))} as ${r.listed ? '<b>' + esc(r.current.name) + '</b>, unassigned' : 'a new device (not registered yet)'}</div>
+                        ${oldRowLine(r.old)}
+                        <div class="a-sub">SIM 1 / SIM 2 are not written to the phone — check them in its Settings.</div>
+                    </div>
+                </div>
+                <div class="a-foot"><span class="spacer"></span>
+                    <button class="a-btn good" data-act="reactivateDevice" data-id="${esc(r.deviceId)}"${r.listed ? '' : ' disabled'}>Reactivate</button>
+                    <button class="a-btn" data-act="dismissReturned" data-id="${esc(r.deviceId)}">Dismiss</button>
+                </div>
+            </div>`).join('');
+        }
+        // The banner: requests only — they are waiting on you; a reinstall is
+        // already working as a new device.
+        const banner = document.getElementById('deviceReqBanner');
+        if (banner) {
+            const newest = deviceReq.requests[0];
+            const key = newest ? newest.deviceId + ':' + newest.at : '';
+            const show = !!newest && deviceReqBannerHidden !== key;
+            banner.hidden = !show;
+            if (show) document.getElementById('deviceReqBannerText').innerHTML = deviceReq.requests.length === 1
+                ? `\u{1F4F1} Removed phone <b>${esc(newest.name || newest.model || newest.deviceId)}</b> asks to come back for <b>${esc(newest.userName || newest.userId)}</b>.`
+                : `\u{1F4F1} <b>${deviceReq.requests.length}</b> removed phones ask to come back.`;
+        }
+    }
+
+    function dismissDeviceReqBanner() {
+        const newest = deviceReq.requests[0];
+        if (newest) deviceReqBannerHidden = newest.deviceId + ':' + newest.at;
+        renderDeviceReturns(deviceReq);
+    }
+
+    /** Requests + returned without opening Devices (banner). Users off: 404, nothing to show. */
+    async function loadDeviceReturns() {
+        if (me.role !== 'admin') return;
+        try {
+            const r = await fetch('/api/devices', { headers: authHeaders() });
+            if (!r.ok) return;
+            renderDeviceReturns(await r.json());
+        } catch (e) { /* the next event or reconnect tries again */ }
+    }
+
+    async function approveDevice(id) {
+        const q = deviceReq.requests.find(x => x.deviceId === id);
+        if (!q) return;
+        if (!(await askConfirm(`Take this phone back?\n\n${q.name || q.model || id} — for ${q.userName || q.userId}.\n\n`
+            + (q.old ? 'It returns as it was when removed (name, SIM numbers, fallback SIM), owned by '
+                       + (q.userName || q.userId) + ', and starts forwarding again.'
+                     : 'It was removed before this feature existed, so it returns as a new row owned by '
+                       + (q.userName || q.userId) + '.'), { ok: 'Approve' }))) return;
+        await adminPost('/api/devices/' + encodeURIComponent(id) + '/approve', {}, 'Approved — the phone unlocks within a few seconds');
+        loadDeviceReturns();
+    }
+
+    async function denyDevice(id) {
+        const q = deviceReq.requests.find(x => x.deviceId === id);
+        if (!q) return;
+        if (!(await askConfirm(`Deny ${q.name || q.model || id}?\n\nIt stays removed. The phone forgets the username `
+            + 'and can ask again later by entering one again.', { ok: 'Deny', danger: true }))) return;
+        await adminPost('/api/devices/' + encodeURIComponent(id) + '/deny', {}, 'Denied — the phone stays removed');
+        loadDeviceReturns();
+    }
+
+    async function reactivateDevice(id) {
+        const r = deviceReq.returned.find(x => x.deviceId === id);
+        if (!r) return;
+        const o = r.old || {};
+        if (!(await askConfirm(`Reactivate ${o.name || id}?\n\nIts old name`
+            + (o.simNumber ? ', fallback SIM ' + o.simNumber : '')
+            + (o.userId ? (o.ownerActive ? ' and owner ' + (o.userName || o.userId) + ' (pushed to the phone)' : ' — the old owner is no longer active, so it stays unassigned') : '')
+            + ' go back on it.\n\nSIM 1 / SIM 2 are not written to the phone: a reinstalled phone may have new SIMs.',
+            { ok: 'Reactivate' }))) return;
+        await adminPost('/api/devices/' + encodeURIComponent(id) + '/reactivate', {}, 'Reactivated');
+        loadDeviceReturns();
+    }
+
+    async function dismissReturned(id) {
+        await adminPost('/api/devices/' + encodeURIComponent(id) + '/dismiss-returned', {}, null);
+        loadDeviceReturns();
     }
 
     function addHost() {
@@ -4209,6 +4442,10 @@
             case 'reissue':      reissue(id);              break;
             case 'purge':        purgeUser(id);            break;
             case 'removeDevice': removeDevice(id);         break;
+            case 'approveDevice':    approveDevice(id);    break;
+            case 'denyDevice':       denyDevice(id);       break;
+            case 'reactivateDevice': reactivateDevice(id); break;
+            case 'dismissReturned':  dismissReturned(id);  break;
             case 'pushUsername': pushUsername(id);         break;
             case 'removeHost':   removeHost(parseInt(id, 10)); break;
             case 'removeOldCopies': removeOldCopies(); break;

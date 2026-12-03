@@ -1,5 +1,5 @@
 /**
- * server.js — GetOTP Render Server v4.44.4
+ * server.js — GetOTP Render Server v4.45.0
  *
  * VERSIONING: this server and the Android app version INDEPENDENTLY. There is
  * no single "GetOTP system version" — the app is far ahead because it changes
@@ -122,6 +122,15 @@ store.setSuggestionHook((sms) => {
     console.log(`[teach] Suggestion for "${s.rule}": ${JSON.stringify(s.pattern)} (anchor: ${s.anchor})`);
 });
 
+// A removed phone asks to come back, or was reinstalled (4.45.0): the Devices
+// page refreshes, the dashboard shows a toast, and OTP Master gets a push.
+store.users.setDeviceEventHook((ev) => {
+    store.notifyDevicesChanged();
+    store.broadcast('device_request', { type: ev.type, deviceId: ev.deviceId, name: ev.name,
+                                        userName: ev.userName || '' }, { adminOnly: true });
+    alerts.deviceEvent(ev);
+});
+
 const app = express();
 // A JSON value such as {"toString": 1} makes String(value) THROW — found by
 // fuzzing every route (review, 4.43.1): a 500 from /api/send/retry, /cancel,
@@ -148,7 +157,11 @@ app.use(express.json({ limit: '100kb', reviver: (k, v) => (HOSTILE_KEYS.has(k) ?
 const asyncRoute = fn => (req, res, next) =>
     Promise.resolve(fn(req, res, next)).catch(next);
 
-const DEFAULT_GATEWAYS = { bkash: [], rocket: [], dgepayebl: [] };
+// Every endpoint the Payment Auto Fill userscript (v4.5+) calls. The last three
+// were added in 4.44.5: the script calls /dutchbanglavisa (DBBL card OTP),
+// /ific and /nagad, which were 404s here — the script read that as "no OTP
+// yet". Setting GATEWAYS REPLACES this list, so list every name you need there.
+const DEFAULT_GATEWAYS = { bkash: [], rocket: [], dgepayebl: [], dutchbanglavisa: [], ific: [], nagad: [] };
 
 /**
  * Names a gateway alias may not take.
@@ -502,6 +515,10 @@ app.get('/api/settings', requireApiKey, (req, res) => {
         // that keeps telling it, and the one that tells a device that was
         // already idle when it happened.
         revoked:          store.users.isRevoked(req.query.deviceId),
+        // A removed phone's ask to come back (4.45.0): {status:'pending'|'denied', ref}
+        // or null. The poll carries the admin's Deny to the phone, which then
+        // forgets the username; Approve shows as revoked:false above.
+        deviceRequest:    store.usersEnabled() ? store.users.requestStatusFor(req.query.deviceId) : null,
         // Per device: the newer of the broadcast timestamp and this owner's.
         // RemoteCommands already de-duplicates by timestamp, so targeting
         // needed no app change at all.
@@ -1463,8 +1480,11 @@ app.get('/api/devices', usersGate, requireAdmin, (req, res) => {
                    // d.clearedTs on the dashboard to show cleared / pending.
                    clearTarget: store.commandsFor(d.id).clearLogTs || 0
                })),
-               // Removed devices are NOT listed (4.39.0, Riad's rule): removed
-               // means gone from the dashboard until the app is reinstalled.
+               // Removed devices are NOT listed (4.39.0, Riad's rule). Since
+               // 4.45.0 the admin sees the ways back: removed phones asking to
+               // come back, and removed phones that were reinstalled.
+               requests: store.users.listRequests(),
+               returned: store.users.listReturned(),
                hideAfterDays: store.users.HIDE_AFTER_DAYS,
                deleteAfterDays: store.users.DELETE_AFTER_DAYS });
 });
@@ -1525,6 +1545,56 @@ app.post('/api/devices/:id/remove', usersGate, requireAdmin, requireIdentityLoad
     res.json({ success: true });
 });
 
+// ─── Ways back for a removed phone (4.45.0) ──────────────────────
+//
+// Approve / Deny a removed phone's request (it entered a username without
+// reinstalling), and Reactivate / Dismiss a removed phone that was reinstalled.
+// See "WAYS BACK" in lib/users.js. Admin only, identity must be loaded (a
+// decision made against a cache could not be saved).
+app.post('/api/devices/:id/approve', usersGate, requireAdmin, requireIdentityLoaded, (req, res) => {
+    const id = String(req.params.id || '');
+    const r = store.users.approveRequest(id);
+    if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    // Wake it: the phone polls at once, sees revoked:false and unlocks. Without
+    // FCM it finds out on its next 30 s poll.
+    fcm.send('sync', Date.now(), 'device_' + id, {});
+    store.notifyDevicesChanged();
+    outbox.sweep();
+    res.json({ success: true, device: r.device, userId: r.userId });
+});
+
+app.post('/api/devices/:id/deny', usersGate, requireAdmin, requireIdentityLoaded, (req, res) => {
+    const id = String(req.params.id || '');
+    const r = store.users.denyRequest(id);
+    if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    fcm.send('sync', Date.now(), 'device_' + id, {});   // the phone learns at once and forgets the username
+    store.notifyDevicesChanged();
+    res.json({ success: true });
+});
+
+app.post('/api/devices/:id/reactivate', usersGate, requireAdmin, requireIdentityLoaded, (req, res) => {
+    const id = String(req.params.id || '');
+    const r = store.users.reactivateReturned(id);
+    if (!r.ok) return res.status(r.status || 400).json({ error: r.error });
+    let pushed = null;
+    if (r.userId) {
+        // Owner the same way Push username does it: assigned now, and the name
+        // written into the phone's Settings (confirmed when it registers).
+        const p = store.users.pushUsername(id, r.userId);
+        if (p.ok) { fcm.send('set_username', p.ts, 'device_' + id, { username: p.name }); pushed = p.name; }
+    }
+    store.notifyDevicesChanged();
+    outbox.sweep();
+    res.json({ success: true, device: store.users.getDevice(id),
+               owner: pushed, ownerMissing: !!r.ownerMissing });
+});
+
+app.post('/api/devices/:id/dismiss-returned', usersGate, requireAdmin, requireIdentityLoaded, (req, res) => {
+    const r = store.users.dismissReturned(String(req.params.id || ''));
+    if (r.ok) store.notifyDevicesChanged();
+    res.json({ success: r.ok });
+});
+
 // ─── Allowed hosts ──────────────────────────────────────────────
 //
 // Served to the app on /api/settings so moving to a new server is a dashboard
@@ -1554,13 +1624,14 @@ app.post('/api/register', requireApiKey, (req, res) => {
         // say so plainly rather than 404ing an app that will retry forever.
         return res.json({ success: true, usersEnabled: false });
     }
-    const { deviceId, model, name, claimedUser, installId, sims, canSendSms, appVersion } = req.body || {};
+    const { deviceId, model, name, claimedUser, installId, sims, canSendSms, appVersion, requestRef } = req.body || {};
     // SIM 1 / SIM 2 as the phone has them (app 4.35.0). Passed through ONLY
     // when it is a list: an older app sends nothing, and "nothing" must keep
     // what is stored rather than read as "both slots empty".
     const simsBefore = store.users.simsVersion();
     const device = store.users.registerDevice(deviceId, {
         model, name, claimedUser, installId,
+        requestRef: typeof requestRef === 'string' ? requestRef : undefined,
         sims: Array.isArray(sims) ? sims : undefined,
         // Can this phone send for the dashboard (app 4.36.0)? Absent = keep.
         canSendSms: typeof canSendSms === 'boolean' ? canSendSms : undefined,
@@ -1576,8 +1647,13 @@ app.post('/api/register', requireApiKey, (req, res) => {
     // flag says what happened; the status code stays out of it. Same reasoning
     // as the 200 on a declined /sms.
     if (device && device.revoked) {
+        // `request` (4.45.0): where a username this removed phone sent stands —
+        // pending (waiting for the admin), denied, unknown_user, inactive_user,
+        // or '' when it sent none. `requestRef` names the ask, so a restart
+        // re-sending the same username is not mistaken for a new one.
         return res.json({ success: false, usersEnabled: true,
-                          revoked: true, needsUsername: false, error: device.error });
+                          revoked: true, needsUsername: false, error: device.error,
+                          request: device.request || '', requestRef: device.requestRef || '' });
     }
     if (device && device.error) return res.status(400).json({ error: device.error });
     res.json({
