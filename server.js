@@ -1,5 +1,5 @@
 /**
- * server.js — GetOTP Render Server v4.45.1
+ * server.js — GetOTP Render Server v4.45.2
  *
  * VERSIONING: this server and the Android app version INDEPENDENTLY. There is
  * no single "GetOTP system version" — the app is far ahead because it changes
@@ -268,6 +268,22 @@ app.use((req, res, next) => {
     next();
 });
 
+// ─── Held phone checks follow every dashboard change (4.45.2) ────
+//
+// Any change made through the API — a toggle, an override, a command, a
+// removal, a move, a username push, an SMS queued — answers the held
+// /api/settings checks of the phones it affects, the moment the request
+// finishes. One rule here instead of a call in forty routes, so a route added
+// later cannot forget it. Phones whose state did not change keep waiting (each
+// held check compares its own payload). /sms is left out: it changes nothing a
+// phone is told, and it is the busiest path.
+app.use((req, res, next) => {
+    if (req.method === 'POST' && req.path !== '/sms') {
+        res.on('finish', () => { if (settingsHold.size() > 0) setImmediate(settingsHold.check); });
+    }
+    next();
+});
+
 // ─── Auth middleware ────────────────────────────────────────────
 
 /**
@@ -472,7 +488,6 @@ app.get('/get', requireGetKey, asyncRoute((req, res) => serveOtp(req, res, undef
 // after a force-stop and on devices without Play Services, and Test Message is
 // the button you press precisely when FCM is the thing that is broken.
 app.get('/api/settings', requireApiKey, (req, res) => {
-    const s = store.getSettings();
     // Presence, from the poll the app already makes. No new mechanism, no new
     // request — this is what answers "which phones are alive?" on the dashboard.
     if (req.query.deviceId) {
@@ -489,20 +504,58 @@ app.get('/api/settings', requireApiKey, (req, res) => {
             keepOnline.noteReport(req.query.deviceId, req.query.keepOnline === '1', req.query.battExempt === '1');
         }
     }
-    const cmds = store.commandsFor(req.query.deviceId);
-    const pushName = store.usersEnabled() ? store.users.pendingUsernameFor(req.query.deviceId) : null;
+
+    const deviceId = req.query.deviceId;
+    const payload = settingsPayload(deviceId);
+    const v = settingsVersion(payload);
+
+    // ═════════════════════════════════════════════════════════════
+    // HELD CHECK (server 4.45.2, app 4.40.2) — the instant carrier.
+    //
+    // A phone that sends `wait` (seconds) and the `v` of the answer it already
+    // has is held here until something for THIS phone changes — a toggle, an
+    // override, a command, a removal, a move, a username push, an SMS job — or
+    // the wait runs out. It is then answered with the full, current payload,
+    // exactly as a plain check would be. So the dashboard reaches the phone in
+    // about a second, by a connection the PHONE opened: no push service in the
+    // middle for a battery manager to delay. FCM stays as the second carrier.
+    //
+    // Without `wait` (an older app, the worker, the alarm, the FCM signal
+    // handlers) nothing changes: answered at once, byte for byte as before
+    // plus two fields an older app ignores (`v`, `hold`).
+    // ═════════════════════════════════════════════════════════════
+    const wait = Math.min(Math.max(parseInt(req.query.wait, 10) || 0, 0), SETTINGS_MAX_WAIT_S);
+    if (wait > 0 && deviceId && req.query.v === v && settingsHold.canPark(deviceId)) {
+        return settingsHold.park(req, res, deviceId, v, wait);
+    }
+    // `hold` = how long the server would hold this phone's next check (0 = it
+    // will not: an older server sends nothing, a full table sends 0). The app
+    // asks again AT ONCE only when it is > 0; otherwise it waits its 30 s —
+    // so a refusal can never become a tight loop.
+    res.json(Object.assign(payload, {
+        v, hold: (deviceId && settingsHold.canPark(deviceId)) ? SETTINGS_MAX_WAIT_S : 0 }));
+});
+
+/**
+ * Everything a phone is told on a check. PURE: no presence, no reports — those
+ * happen once, when the request arrives (above). Recomputed when a held check
+ * is answered, so it is always the state at the moment of answering.
+ */
+function settingsPayload(deviceId) {
+    const cmds = store.commandsFor(deviceId);
+    const pushName = store.usersEnabled() ? store.users.pendingUsernameFor(deviceId) : null;
 
     // Computed ONCE, used once. Each of these was computed twice — once to
     // check truthiness, once to get the value — on every 30-second poll from
     // every phone. move.forDevice and outbox.dueCount iterate their whole map;
     // keepOnline.forDevice is a lookup but the closure was recreated twice.
-    const deviceKeepOnline = req.query.deviceId && keepOnline.forDevice(req.query.deviceId);
-    const deviceMove       = move.forDevice(req.query.deviceId, id => store.users.ownerOf(id));
-    const deviceDueCount   = store.usersEnabled() ? outbox.dueCount(req.query.deviceId) : 0;
+    const deviceKeepOnline = deviceId && keepOnline.forDevice(deviceId);
+    const deviceMove       = move.forDevice(deviceId, id => store.users.ownerOf(id));
+    const deviceDueCount   = store.usersEnabled() ? outbox.dueCount(deviceId) : 0;
 
-    res.json({
+    return {
         // The EFFECTIVE answer for this device — what it should DO.
-        globalForwarding: store.forwardingFor(req.query.deviceId),
+        globalForwarding: store.forwardingFor(deviceId),
         // ...and the RAW global switch, which is what a "dashboard transition"
         // means. The app used to see only the effective value and treat every
         // change of it as an admin toggle, so a user starting or expiring their
@@ -514,11 +567,11 @@ app.get('/api/settings', requireApiKey, (req, res) => {
         // the /sms carrier goes quiet the moment it works — this is the one
         // that keeps telling it, and the one that tells a device that was
         // already idle when it happened.
-        revoked:          store.users.isRevoked(req.query.deviceId),
+        revoked:          store.users.isRevoked(deviceId),
         // A removed phone's ask to come back (4.45.0): {status:'pending'|'denied', ref}
         // or null. The poll carries the admin's Deny to the phone, which then
         // forgets the username; Approve shows as revoked:false above.
-        deviceRequest:    store.usersEnabled() ? store.users.requestStatusFor(req.query.deviceId) : null,
+        deviceRequest:    store.usersEnabled() ? store.users.requestStatusFor(deviceId) : null,
         // Per device: the newer of the broadcast timestamp and this owner's.
         // RemoteCommands already de-duplicates by timestamp, so targeting
         // needed no app change at all.
@@ -570,12 +623,88 @@ app.get('/api/settings', requireApiKey, (req, res) => {
               ? { allowedHosts: store.users.getAllowedHosts() } : {}),
         // Which user owns this device, so the app can join that FCM topic and
         // admin targeting can reach some phones and not others.
-        userId:           (store.usersEnabled() && req.query.deviceId
-                           && store.users.ownerOf(req.query.deviceId) !== store.users.ADMIN_ID)
-                              ? store.users.ownerOf(req.query.deviceId)
+        userId:           (store.usersEnabled() && deviceId
+                           && store.users.ownerOf(deviceId) !== store.users.ADMIN_ID)
+                              ? store.users.ownerOf(deviceId)
                               : ''
-    });
-});
+    };
+}
+
+/** Identity of a payload for the held check. serverTime is left out: it changes every call. */
+function settingsVersion(payload) {
+    const copy = Object.assign({}, payload);
+    delete copy.serverTime;
+    return crypto.createHash('sha1').update(JSON.stringify(copy)).digest('hex').slice(0, 16);
+}
+
+/**
+ * Up to this long a check is held. Same ceiling as /get?wait=: under the proxy's
+ * idle limits, and the phone asks again the moment it is answered.
+ */
+const SETTINGS_MAX_WAIT_S = 25;
+
+const settingsHold = (() => {
+    /** Two per phone: one check in flight, and the next one starting as it is answered. */
+    const PER_DEVICE = 2;
+    const MAX = Math.max(100, parseInt(process.env.MAX_SETTINGS_HOLDS || '2000', 10) || 2000);
+    const parked = new Set();          // { deviceId, v, res, timer }
+    const perDevice = new Map();
+    let ticker = null;
+
+    function canPark(deviceId) {
+        return !shuttingDown && parked.size < MAX && (perDevice.get(deviceId) || 0) < PER_DEVICE;
+    }
+
+    function park(req, res, deviceId, v, waitS) {
+        const h = { deviceId, v, res, timer: null, waitS };
+        parked.add(h);
+        perDevice.set(deviceId, (perDevice.get(deviceId) || 0) + 1);
+        h.timer = setTimeout(() => answer(h), waitS * 1000);
+        res.on('close', () => drop(h));
+        // Time-based changes (an override running out, a send window opening)
+        // have no event of their own: a light tick re-checks while anything waits.
+        if (!ticker) { ticker = setInterval(check, 1000); ticker.unref(); }
+    }
+
+    function drop(h) {
+        if (!parked.delete(h)) return false;
+        clearTimeout(h.timer);
+        const n = (perDevice.get(h.deviceId) || 1) - 1;
+        if (n > 0) perDevice.set(h.deviceId, n); else perDevice.delete(h.deviceId);
+        if (parked.size === 0 && ticker) { clearInterval(ticker); ticker = null; }
+        return true;
+    }
+
+    /** Answer with the CURRENT state — the same payload a plain check gets. */
+    function answer(h) {
+        if (!drop(h)) return;
+        if (h.res.headersSent || h.res.writableEnded) return;
+        try {
+            const payload = settingsPayload(h.deviceId);
+            // hold = how long this one was allowed to wait: >0 tells the phone the
+            // server holds checks, so it may ask again at once.
+            h.res.json(Object.assign(payload, { v: settingsVersion(payload), hold: h.waitS }));
+        } catch (e) {
+            console.error('[server] held settings answer failed:', e && e.message);
+            try { h.res.status(500).json({ error: 'Internal error' }); } catch (_) { /* gone */ }
+        }
+    }
+
+    /** Answer every held check whose state changed. Cheap: a few lookups per phone. */
+    function check() {
+        for (const h of Array.from(parked)) {
+            let now;
+            try { now = settingsVersion(settingsPayload(h.deviceId)); }
+            catch (e) { now = null; }
+            if (now !== h.v) answer(h);
+        }
+    }
+
+    /** Shutting down: answer everyone now, so phones reconnect to the next instance. */
+    function releaseAll() { for (const h of Array.from(parked)) answer(h); }
+
+    return { canPark, park, check, releaseAll, size: () => parked.size };
+})();
 
 
 // 2b. GATEWAY ALIASES — /bkash, /rocket, /dgepayebl …
@@ -2006,6 +2135,8 @@ async function shutdown(signal) {
     hardStop.unref();
 
     try { server.close(); } catch (e) { /* already closed */ }
+    // Held phone checks: answer now, so the phones reconnect to the next instance.
+    try { settingsHold.releaseAll(); } catch (e) { /* best effort */ }
     // The outbox starts NOW, alongside the config and identity saves — it used
     // to wait behind up to 8 s of them and 2 s of alerts inside the 10 s
     // deadline, so a slow Firestore at a deploy reached it last (review, 4.43.1).
