@@ -1,5 +1,5 @@
 /**
- * server.js — GetOTP Render Server v4.45.0
+ * server.js — GetOTP Render Server v4.45.1
  *
  * VERSIONING: this server and the Android app version INDEPENDENTLY. There is
  * no single "GetOTP system version" — the app is far ahead because it changes
@@ -1509,8 +1509,12 @@ app.post('/api/devices/:id/rename', usersGate, requireAdmin, requireIdentityLoad
 app.post('/api/devices/:id/push-username', usersGate, requireAdmin, requireIdentityLoaded, (req, res) => {
     const id = String(req.params.id || '');
     if (store.users.isRevoked(id)) {
+        // 4.45.1: this said "only when the app is reinstalled" — stale since
+        // 4.45.0, when a removed phone can ask to come back with a username.
         return res.status(409).json({ error: 'This device was removed. It comes back only '
-            + 'when the app is reinstalled on it, as a new device.' });
+            + 'through you: its user saves a username on the phone (you then Approve the '
+            + 'request under Devices → Removed phones), or the app is reinstalled (you can '
+            + 'then Reactivate it).' });
     }
     const r = store.users.pushUsername(id, (req.body || {}).userId);
     if (!r.ok) return res.status(r.status || 400).json({ error: r.error });

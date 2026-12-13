@@ -3752,7 +3752,8 @@
                 + (x.d.lastActive ? sinceWhen(x.d.lastActive) : 'never')
                 + '\n   newer: ' + x.newer.name + ' (' + x.newer.id + ')').join('\n')
             + '\n\nOnly the old rows go. If one of them is in fact a separate phone that is just '
-            + 'switched off, it comes back only by reinstalling the app on it.', { ok: 'Remove', danger: true }))) return;
+            + 'switched off, it comes back only through you: its user saves a username on it (you '
+            + 'Approve), or the app is reinstalled (you can Reactivate).', { ok: 'Remove', danger: true }))) return;
         let n = 0;
         for (const x of list) {
             try {
